@@ -1,31 +1,25 @@
-// OAuth for the backends in hooks.json: delivery credentials through the SDK's
-// managed OAuth, and the logins a person completes in a browser.
-//
-// Deliveries never create a login. They fail `interaction_required`, and the
-// failure's diagnostic marks the backend; at the next turn the adapter prepares a
-// login in the background and shows its link where only the person sees it (a
-// widget and a notification, never the transcript). `/ahp login`, `/ahp status`
-// and `/ahp logout` are the explicit controls.
-//
-// As in MCP clients, a login belongs to the pi that prepared it: it listens on a
-// port of its own for the redirect, keeps showing the same link until the login
-// ends, and completes it. Grants are shared through the store, so every pi uses
-// the newest sign-in, and drops its own link once it sees one.
-//
-// Each backend has its own grants: the grant partition is the backend id, so one
-// sign-in covers its event and upload endpoints, and no other backend's.
-import { auth, AuthError, type DeliveryAuthContext, type DeliveryAuthFailure, type DeliveryAuthProvider } from "agenthooksprotocol/client";
-import { bindingKey, managedOAuth, type ClientConfig, type Operation, type PendingLogin, type StoredRecord } from "agenthooksprotocol/oauth";
+// OAuth for the backends in hooks.json: MCP-aligned OAuthClientProvider backed
+// by a 0600 JSON file, with an ephemeral loopback callback server for browser
+// sign-in and /ahp status | login | logout commands.
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
+import type { AuthContext, AuthProviderResolver } from "agenthooksprotocol/client";
+import {
+  auth,
+  OAuthError,
+  UnauthorizedError,
+  type FetchLike,
+  type OAuthClientInformation,
+  type OAuthClientInformationFull,
+  type OAuthClientMetadata,
+  type OAuthClientProvider,
+  type OAuthTokens,
+} from "agenthooksprotocol/oauth";
 import { receive, type Receiver } from "./callback.js";
-import { networkPolicy, type NetworkPolicy } from "./network.js";
-import { backendAuth, trustedIssuer, type BackendAuth, type Endpoint } from "./settings.js";
-import { FileSecrets, FileTokenStore } from "./store.js";
+import { backendAuth, type BackendAuth } from "./settings.js";
+import { AuthStore, SecretFile } from "./store.js";
 
-export const NAMESPACE = "dev.pi";
 const SOFTWARE_ID = "@agenthooksprotocol/adapter-pi";
-const DELIVERY_BUDGET_MS = 60_000;
-const PREPARE_BUDGET_MS = 60_000;
 
 /** What the logins need from pi. Every call reads the latest session context. */
 export interface LoginHost {
@@ -39,183 +33,284 @@ export interface LoginHost {
   log(text: string): void;
 }
 
-type Managed = ReturnType<typeof managedOAuth>;
-
-interface Backend extends BackendAuth {
-  oauth: Managed;
+/** Optional overrides for testing. */
+export interface LoginOptions {
+  fetch?: FetchLike;
 }
 
-/** A login this pi prepared, and the listener for its redirect. */
-interface Active {
-  login: PendingLogin;
-  receiver: Receiver;
-  /** Scopes it was prepared for: a grant from elsewhere must cover them. */
-  required: readonly string[];
-  /** The grant when it was prepared: a newer one means someone signed in. */
-  grant: { key: string; record: StoredRecord | undefined } | undefined;
+/** An in-progress interactive login and its ephemeral loopback listener. */
+interface ActiveLogin {
+  readonly serverUrl: string;
+  readonly authorizationUrl: string;
+  readonly state: string;
+  readonly expiresAt: number;
+  readonly requiredScope: string | undefined;
+  readonly initialAccessToken: string | undefined;
+  readonly provider: PiOAuthClientProvider;
+  readonly receiver: Receiver;
   expiry?: ReturnType<typeof setTimeout>;
-  /** `/ahp login` waiting for the login to end. */
   waiters: (() => void)[];
-  /** Set once the login has ended: nothing waits on it after that. */
   ended?: boolean;
 }
 
-/** Where OAuth requests may go; tests substitute their own. */
-export interface LoginOptions {
-  network?: (allowPrivateNetwork: boolean) => NetworkPolicy;
+function bindingScopes(binding: Record<string, unknown> | undefined): string[] {
+  return binding?.type === "oauth" && Array.isArray(binding.scopes) ? (binding.scopes as string[]) : [];
 }
 
-function budget(ms: number, signal?: AbortSignal): Operation {
-  return { signal: signal ?? new AbortController().signal, deadline: Date.now() + ms };
+function configuredScopes(backend: BackendAuth): string | undefined {
+  const scopes = backend.settings.scopes ?? bindingScopes(backend.preset);
+  return scopes.length ? scopes.join(" ") : undefined;
 }
 
-/** Whether `value` is an address on this redirect: the one a browser ends on. */
+function mergeScopes(a: string | undefined, b: string | undefined): string | undefined {
+  const all = [...new Set([...(a?.split(/\s+/) ?? []), ...(b?.split(/\s+/) ?? [])].filter(Boolean))];
+  return all.length ? all.join(" ") : undefined;
+}
+
+function coversScopes(have: string | undefined, need: string | undefined): boolean {
+  if (!need) return true;
+  if (!have) return false;
+  const set = new Set(have.split(/\s+/).filter(Boolean));
+  return need.split(/\s+/).filter(Boolean).every((s) => set.has(s));
+}
+
 function onRedirect(value: string, redirectUri: string): boolean {
   try {
-    const actual = new URL(value), expected = new URL(redirectUri);
+    const actual = new URL(value);
+    const expected = new URL(redirectUri);
     return actual.origin === expected.origin && actual.pathname === expected.pathname;
   } catch {
     return false;
   }
 }
 
-function stateOf(callback: string): string | null {
-  try {
-    return new URL(callback).searchParams.get("state");
-  } catch {
-    return null;
+function describeError(error: unknown): string {
+  if (error instanceof OAuthError) return error.errorDescription ? `${error.errorCode}: ${error.errorDescription}` : error.errorCode;
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+/**
+ * File-backed `OAuthClientProvider` for one backend.
+ *
+ * Used in two modes:
+ * - Interactive login (`redirectUrl` set): handles DCR/CIMD, PKCE S256 redirect
+ *   capture, and authorization code exchange.
+ * - Background delivery (`redirectUrl` unset): serves stored tokens, silently
+ *   refreshes or runs `client_credentials`, and signals `onLoginNeeded` instead
+ *   of opening a browser or registering a client without a loopback port.
+ */
+export class PiOAuthClientProvider implements OAuthClientProvider {
+  readonly redirectUrl: string | undefined;
+  readonly clientMetadata: OAuthClientMetadata;
+  readonly clientMetadataUrl: string | undefined;
+  pendingState: string | undefined;
+  authorizationUrl: URL | undefined;
+  #registeredClient: OAuthClientInformationFull | undefined;
+  #codeVerifier: string | undefined;
+  readonly #backend: BackendAuth;
+  readonly #store: AuthStore;
+  readonly #secrets: SecretFile;
+  readonly #interactive: boolean;
+  readonly #onLoginNeeded: ((scope?: string) => void) | undefined;
+
+  constructor(options: {
+    backend: BackendAuth;
+    store: AuthStore;
+    secrets: SecretFile;
+    redirectUrl?: string;
+    scope?: string;
+    onLoginNeeded?: (scope?: string) => void;
+  }) {
+    this.#backend = options.backend;
+    this.#store = options.store;
+    this.#secrets = options.secrets;
+    this.#interactive = options.redirectUrl !== undefined;
+    this.#onLoginNeeded = options.onLoginNeeded;
+
+    const flow = this.#flow();
+    // Delivery mode uses a placeholder redirectUrl only so auth() can reach
+    // redirectToAuthorization() if a refresh fails or step-up scope is needed.
+    this.redirectUrl = flow === "client_credentials"
+      ? undefined
+      : (options.redirectUrl ?? "http://127.0.0.1/callback");
+    this.clientMetadataUrl = options.backend.settings.clientMetadataDocument?.url;
+
+    const scope = options.scope ?? configuredScopes(options.backend);
+    this.clientMetadata = flow === "client_credentials"
+      ? {
+          grant_types: ["client_credentials"],
+          client_name: options.backend.settings.registration?.clientName ?? "pi (Agent Hooks Protocol)",
+          software_id: SOFTWARE_ID,
+          ...(scope ? { scope } : {}),
+        }
+      : {
+          redirect_uris: this.redirectUrl ? [this.redirectUrl] : [],
+          token_endpoint_auth_method: "none",
+          grant_types: ["authorization_code", "refresh_token"],
+          response_types: ["code"],
+          application_type: "native",
+          client_name: options.backend.settings.registration?.clientName ?? "pi (Agent Hooks Protocol)",
+          software_id: SOFTWARE_ID,
+          ...(scope ? { scope } : {}),
+        };
   }
-}
 
-/** The scopes an endpoint's oauth binding names. */
-function bindingScopes(binding: Record<string, unknown> | undefined): string[] {
-  return binding?.type === "oauth" && Array.isArray(binding.scopes) ? (binding.scopes as string[]) : [];
-}
+  #flow(): "authorization_code_pkce" | "client_credentials" {
+    return this.#backend.settings.flow
+      ?? (this.#backend.preset?.flow as "authorization_code_pkce" | "client_credentials" | undefined)
+      ?? "authorization_code_pkce";
+  }
 
-/** The scopes an endpoint may have, as `#select` gives them: oauth.scopes, else
- * its binding's. */
-function allowedAt(backend: BackendAuth, endpoint: Endpoint): string[] {
-  return backend.settings.scopes ?? bindingScopes(endpoint.authentication);
-}
+  async #preRegisteredClient(): Promise<OAuthClientInformation | undefined> {
+    const { settings, preset } = this.#backend;
+    const clientId = settings.clientId ?? (preset?.clientId as string | undefined);
+    if (!clientId) return undefined;
+    const secretRef = settings.clientSecretRef ?? (preset?.clientSecretRef as string | undefined);
+    if (!secretRef) return { client_id: clientId };
+    const clientSecret = await this.#secrets.get(secretRef);
+    if (clientSecret === undefined) {
+      throw new OAuthError("invalid_client", `Secret reference "${secretRef}" not found in ahp-secrets.json`);
+    }
+    return { client_id: clientId, client_secret: clientSecret };
+  }
 
-/** An access_denied that named scopes. `outside`: allowed on no endpoint.
- * `partial`: allowed on some endpoints, not on the one refused. `unclear`:
- * allowed where it may have been refused, so the issuer may simply have granted
- * fewer. Only outside and partial are refusals a person can act on. */
-interface Refusal {
-  required: readonly string[];
-  outside: string[];
-  partial: string[];
-  unclear: string[];
-}
+  state(): string {
+    this.pendingState = randomBytes(16).toString("hex");
+    return this.pendingState;
+  }
 
-/** Where a failure is shown: a prepare's own failure, or one a delivery or
- * configuration discovery reported. */
-type Source = "prepare" | "delivery";
+  async clientInformation(): Promise<OAuthClientInformation | undefined> {
+    const preRegistered = await this.#preRegisteredClient();
+    const saved = await this.#store.get(this.#backend.id);
 
-function code(error: unknown): string {
-  return error instanceof AuthError ? error.code : error instanceof Error && error.name === "TimeoutError" ? "timeout" : "provider_failed";
+    if (!this.#interactive && this.#flow() !== "client_credentials") {
+      // Background delivery: only proceed into auth() if we have a refresh_token
+      // to refresh silently; otherwise signal that interactive login is needed
+      // before DCR or redirect can run.
+      if (!saved?.tokens?.refresh_token) {
+        this.#onLoginNeeded?.();
+        throw new UnauthorizedError("Sign-in required");
+      }
+      return preRegistered ?? saved.clientInformation;
+    }
+
+    if (preRegistered) return preRegistered;
+    if (this.#registeredClient) return this.#registeredClient;
+
+    const stored = saved?.clientInformation;
+    if (!stored) return undefined;
+    // Dynamic clients are bound to the ephemeral loopback redirect_uri they were
+    // registered with; if this login uses a different port, register a fresh one.
+    if (
+      this.#interactive &&
+      this.redirectUrl &&
+      Array.isArray(stored.redirect_uris) &&
+      !stored.redirect_uris.map(String).includes(this.redirectUrl)
+    ) {
+      return undefined;
+    }
+    return stored;
+  }
+
+  async saveClientInformation(clientInformation: OAuthClientInformationFull): Promise<void> {
+    this.#registeredClient = clientInformation;
+    await this.#store.setClientInformation(this.#backend.id, clientInformation);
+  }
+
+  async tokens(): Promise<OAuthTokens | undefined> {
+    return (await this.#store.get(this.#backend.id))?.tokens;
+  }
+
+  async saveTokens(tokens: OAuthTokens): Promise<void> {
+    await this.#store.setTokens(this.#backend.id, tokens);
+  }
+
+  redirectToAuthorization(authorizationUrl: URL): void {
+    if (!this.#interactive) {
+      const scope = authorizationUrl.searchParams.get("scope") ?? undefined;
+      this.#onLoginNeeded?.(scope);
+      throw new UnauthorizedError("Sign-in required");
+    }
+    this.authorizationUrl = authorizationUrl;
+  }
+
+  saveCodeVerifier(codeVerifier: string): void {
+    this.#codeVerifier = codeVerifier;
+  }
+
+  codeVerifier(): string {
+    if (!this.#codeVerifier) throw new Error("No PKCE code verifier saved");
+    return this.#codeVerifier;
+  }
+
+  async invalidateCredentials(scope: "all" | "client" | "tokens" | "verifier"): Promise<void> {
+    if (scope === "all") {
+      this.#registeredClient = undefined;
+      this.#codeVerifier = undefined;
+      await this.#store.clear(this.#backend.id);
+    } else if (scope === "tokens") {
+      await this.#store.setTokens(this.#backend.id, undefined);
+    } else if (scope === "client") {
+      this.#registeredClient = undefined;
+      await this.#store.setClientInformation(this.#backend.id, undefined);
+    } else if (scope === "verifier") {
+      this.#codeVerifier = undefined;
+    }
+  }
+
+  prepareTokenRequest(scope?: string): URLSearchParams | undefined {
+    if (this.#flow() !== "client_credentials") return undefined;
+    const params = new URLSearchParams({ grant_type: "client_credentials" });
+    const effective = scope ?? configuredScopes(this.#backend);
+    if (effective) params.set("scope", effective);
+    return params;
+  }
 }
 
 export class Logins {
-  readonly store: FileTokenStore;
-  readonly secrets: FileSecrets;
-  readonly provider: DeliveryAuthProvider;
+  readonly store: AuthStore;
+  readonly secrets: SecretFile;
+  readonly authProvider: AuthProviderResolver;
   readonly problems: string[] = [];
-  readonly #backends = new Map<string, Backend>();
-  /** Backends whose last delivery needs a login, with the scopes it needed. */
-  readonly #needed = new Map<string, readonly string[] | undefined>();
-  /** The last authentication failure a delivery or configuration discovery
-   * reported that a login will not fix. */
-  readonly #deliveryFailures = new Map<string, string>();
-  /** The last failure of this pi's own prepare. */
-  readonly #prepareFailures = new Map<string, string>();
-  readonly #active = new Map<string, Active>();
-  readonly #ensuring = new Map<string, Promise<"ready" | Active | string>>();
+  readonly #backends = new Map<string, BackendAuth>();
+  readonly #deliveryProviders = new Map<string, PiOAuthClientProvider>();
+  readonly #needed = new Map<string, string | undefined>();
+  readonly #active = new Map<string, ActiveLogin>();
+  readonly #ensuring = new Map<string, Promise<"ready" | ActiveLogin | string>>();
   readonly #told = new Set<string>();
-  /** The last access_denied naming scopes a person can act on: a past
-   * observation. The allowed scopes are fixed for this instance, so it recurs
-   * whenever the backend asks again; only a sign-out (or a reload) clears it. */
-  readonly #refusals = new Map<string, Refusal>();
-  /** The last prepare's scoped access_denied, for its own failure's hint. */
-  readonly #prepareRefusals = new Map<string, Refusal>();
+  readonly #fetch: FetchLike | undefined;
 
-  constructor(readonly host: LoginHost, agentDir: string, backends: readonly Record<string, unknown>[], options: LoginOptions = {}) {
-    this.store = new FileTokenStore(join(agentDir, "ahp-auth.json"));
-    this.secrets = new FileSecrets(join(agentDir, "ahp-secrets.json"));
-    // Earlier versions kept pending logins, PKCE verifiers included, in the store.
-    void this.store.dropExpiredLogins(AbortSignal.timeout(30_000)).catch(() => {});
+  constructor(
+    readonly host: LoginHost,
+    agentDir: string,
+    backends: readonly Record<string, unknown>[],
+    options: LoginOptions = {},
+  ) {
+    this.store = new AuthStore(join(agentDir, "ahp-auth.json"));
+    this.secrets = new SecretFile(join(agentDir, "ahp-secrets.json"));
+    this.#fetch = options.fetch;
+
     for (const raw of backends) {
       const { auth: backend, problems } = backendAuth(raw);
       this.problems.push(...problems);
-      const network = (options.network ?? networkPolicy)(backend.settings.allowPrivateNetwork);
-      const oauth = managedOAuth({
-        namespace: NAMESPACE,
-        store: this.store,
-        secrets: this.secrets,
-        policyFetch: network.policyFetch,
-        checkDestination: network.checkDestination,
-        loginLifetimeMs: backend.settings.loginLifetimeMs,
-        selectClient: (issuers, resource, context, operation) => this.#select(backend, issuers, resource, context.authentication as Record<string, unknown> | undefined, operation),
-      });
-      this.#backends.set(backend.id, { ...backend, oauth });
+      this.#backends.set(backend.id, backend);
+      if (backend.endpoints.length && !backend.headerAuthorization && backend.preset?.type !== "bearer") {
+        this.#deliveryProviders.set(
+          backend.id,
+          new PiOAuthClientProvider({
+            backend,
+            store: this.store,
+            secrets: this.secrets,
+            onLoginNeeded: (scope) => this.markNeeded(backend.id, scope),
+          }),
+        );
+      }
     }
-    const providers = new Map([...this.#backends].map(([id, backend]) => [id, backend.oauth.provider({ budget: (context) => budget(DELIVERY_BUDGET_MS, context.signal) })]));
-    const route = (id: string) => {
-      const provider = providers.get(id);
-      if (!provider) throw new AuthError("invalid_configuration");
-      return provider;
-    };
-    const oauth: DeliveryAuthProvider = {
-      credential: (context) => route(context.backendId).credential(context),
-      challenge: (context) => route(context.backendId).challenge(context),
-      // A sign-in lets Hooks retry a backend whose configuration discovery it skipped.
-      onPrepared: (listener) => {
-        const stops = [...providers.values()].map((provider) => provider.onPrepared!(listener));
-        return () => stops.forEach((stop) => stop());
-      },
-    };
-    this.provider = auth.compose({
-      bearer: auth.bearer({ resolveCredentialReference: (reference, context) => this.secrets.get(reference, context.signal ?? new AbortController().signal) }),
-      oauth,
-      discover: oauth,
-    });
-  }
 
-  /** Local trust: the issuer, client and scopes this backend may use. */
-  async #select(backend: BackendAuth, issuers: readonly string[], resource: string, binding: Record<string, unknown> | undefined, operation: Operation): Promise<ClientConfig> {
-    operation.signal.throwIfAborted();
-    const { settings } = backend;
-    const preset = binding?.type === "oauth" ? binding : undefined;
-    const flow = settings.flow ?? (preset?.flow as ClientConfig["flow"] | undefined) ?? "authorization_code_pkce";
-    const clientId = settings.clientId ?? (preset?.clientId as string | undefined);
-    const secretRef = settings.clientSecretRef ?? (preset?.clientSecretRef as string | undefined);
-    const issuer = trustedIssuer({
-      configured: settings.issuer ?? (preset?.issuer as string | undefined),
-      trustAdvertised: settings.trustAdvertisedIssuer,
-      flow,
-      confidential: secretRef !== undefined || flow === "client_credentials",
-      advertised: issuers,
-    });
-    if (!issuer) throw new AuthError("access_denied");
-    let clientSecret: string | undefined;
-    if (secretRef !== undefined) {
-      clientSecret = await this.secrets.get(secretRef, operation.signal);
-      if (clientSecret === undefined) throw new AuthError("credential_unavailable");
-    }
-    const scopes = settings.scopes ?? bindingScopes(preset);
-    return {
-      issuer,
-      resource,
-      flow,
-      scopes,
-      grantPartition: backend.id,
-      ...(clientId !== undefined ? { clientId } : {}),
-      ...(clientSecret !== undefined ? { clientSecret } : {}),
-      ...(settings.clientMetadataDocument ? { clientMetadataDocument: settings.clientMetadataDocument } : {}),
-      ...(settings.registration && issuer === settings.issuer
-        ? { registration: { clientName: "pi (Agent Hooks Protocol)", softwareId: SOFTWARE_ID, ...settings.registration } }
-        : {}),
+    this.authProvider = (context: AuthContext) => {
+      if (!context.backendId) return undefined;
+      return this.#deliveryProviders.get(context.backendId);
     };
   }
 
@@ -223,81 +318,60 @@ export class Logins {
     return [...this.#backends.keys()];
   }
 
-  /** A delivery's or initialization's authentication failure, and the endpoint
-   * it happened at when known (configuration discovery: the event endpoint). */
-  observe(backendId: string, failure: DeliveryAuthFailure | undefined, purpose?: Endpoint["purpose"]): void {
-    if (!failure || !this.#backends.has(backendId)) return;
-    if (failure.recovery === "login") {
-      if (!this.#needed.has(backendId)) this.#told.delete(backendId);
-      // Step-up scopes stay needed until a grant covers them: a later failure that
-      // names none does not drop them.
-      const scopes = [...new Set([...(this.#needed.get(backendId) ?? []), ...(failure.requiredScopes ?? [])])];
-      this.#needed.set(backendId, scopes.length ? scopes : undefined);
-      this.#deliveryFailures.delete(backendId);
-    } else {
-      // A scoped access_denied is a refusal (or the issuer granting fewer), kept below.
-      // A retryable one (a token endpoint's 503, say) is logged only: no later
-      // success would clear it.
-      if (failure.recovery === "retry") this.host.log(`${backendId}: delivery failed: ${failure.code}; will retry`);
-      else if (!(failure.code === "access_denied" && failure.requiredScopes?.length)) this.#deliveryFailures.set(backendId, failure.code);
-      // The SDK refuses a step-up beyond the ceiling itself, naming the scopes. One
-      // naming none is something else, and leaves a recorded refusal as it was.
-      if (failure.code === "access_denied" && failure.requiredScopes?.length) {
-        const backend = this.#backends.get(backendId)!;
-        // Several endpoints of that purpose: which one refused is unknown.
-        const candidates = backend.endpoints.filter((endpoint) => endpoint.purpose === purpose);
-        const refusal = this.#judge(backend, failure.requiredScopes, candidates.length === 1 ? candidates[0] : undefined);
-        if (refusal.unclear.length) this.host.log(`${backendId}: refused ${refusal.unclear.join(" ")}, which an endpoint allows: the issuer may have granted fewer`);
-        if (refusal.outside.length || refusal.partial.length) this.#refusals.set(backendId, refusal);
-      }
-    }
+  needsLogin(backendId: string): boolean {
+    return this.#needed.has(backendId);
   }
 
-  /** Judge scopes an access_denied named against what each endpoint may have.
-   * `endpoint`: where it was refused. Unknown (a delivery does not say), a scope
-   * the event endpoint allows is unclear: it may be the issuer granting fewer. */
-  #judge(backend: BackendAuth, required: readonly string[], endpoint: Endpoint | undefined): Refusal {
-    const union = new Set(backend.endpoints.flatMap((one) => allowedAt(backend, one)));
-    const at = endpoint ?? backend.endpoints[0];
-    const allowed = at ? allowedAt(backend, at) : [];
-    const outside = required.filter((scope) => !union.has(scope));
-    const partial = required.filter((scope) => union.has(scope) && !allowed.includes(scope));
-    const unclear = endpoint ? [] : required.filter((scope) => union.has(scope) && allowed.includes(scope));
-    return { required, outside, partial, unclear };
+  /** Record that a backend needs interactive sign-in (optionally with step-up scopes). */
+  markNeeded(backendId: string, scope?: string): void {
+    if (!this.#backends.has(backendId)) return;
+    if (!this.#needed.has(backendId)) this.#told.delete(backendId);
+    this.#needed.set(backendId, mergeScopes(this.#needed.get(backendId), scope));
   }
 
-  /** What the backend last refused that a person can act on. */
-  #refusal(id: string): Refusal | undefined {
-    return this.#refusals.get(id);
-  }
-
-  /** A turn starts: prepare, in the background, each login a delivery asked for,
-   * and drop the links of logins another pi made unnecessary. */
+  /** A turn starts: prepare logins for backends that needed one, and drop active
+   * links if another pi process already completed the sign-in. */
   turnStart(): void {
     for (const id of new Set([...this.#needed.keys(), ...this.#active.keys()])) {
       if (!this.host.hasUI) {
-        // No one to show a link to, and nothing listening once this run ends.
-        if (!this.#told.has(id)) this.host.notify(`Agent Hooks Protocol: ${id} needs a sign-in; run /ahp login ${id} in an interactive pi.`, "warning");
-        this.#told.add(id);
+        if (!this.#told.has(id)) {
+          this.host.notify(`Agent Hooks Protocol: ${id} needs a sign-in; run /ahp login ${id} in an interactive pi.`, "warning");
+          this.#told.add(id);
+        }
         continue;
       }
-      void this.#ensure(this.#backends.get(id)!).then((result) => {
-        if (typeof result === "string" && result !== "ready") this.host.log(`${id}: sign-in not prepared: ${result}`);
+      const backend = this.#backends.get(id);
+      if (!backend) continue;
+      void this.#ensure(backend).then((result) => {
+        if (typeof result === "string" && result !== "ready") {
+          this.host.log(`${id}: sign-in not prepared: ${result}`);
+        }
       });
     }
   }
 
-  /** Signed in, this pi's own live login (prepared now if there is none), or a failure code. */
-  #ensure(backend: Backend): Promise<"ready" | Active | string> {
+  /** Signed in ("ready"), active interactive login, or an error description. */
+  #ensure(backend: BackendAuth): Promise<"ready" | ActiveLogin | string> {
     const running = this.#ensuring.get(backend.id);
     if (running) return running;
     const work = (async () => {
       const active = this.#active.get(backend.id);
+      const neededScope = this.#needed.get(backend.id);
       if (active) {
-        // A login prepared before a delivery asked for more scopes cannot grant them.
-        const covers = (this.#needed.get(backend.id) ?? []).every((scope) => active.required.includes(scope));
-        if (covers && active.login.expiresAt > Date.now() && !(await this.#grantedElsewhere(active)) && this.#active.get(backend.id) === active) return active;
-        await this.#end(backend, active);
+        const saved = await this.store.get(backend.id);
+        const signedInElsewhere =
+          Boolean(saved?.tokens?.access_token) &&
+          saved!.tokens!.access_token !== active.initialAccessToken &&
+          coversScopes(saved!.tokens!.scope, neededScope);
+        if (signedInElsewhere) {
+          this.#done(backend.id);
+          return "ready";
+        }
+        const coversNeeded = coversScopes(active.requiredScope, neededScope);
+        if (coversNeeded && active.expiresAt > Date.now() && this.#active.get(backend.id) === active) {
+          return active;
+        }
+        this.#end(backend.id, active);
       }
       return this.#prepare(backend);
     })().finally(() => this.#ensuring.delete(backend.id));
@@ -305,153 +379,141 @@ export class Logins {
     return work;
   }
 
-  /** Host prepare, with a listener of its own for the login it may create. */
-  async #prepare(backend: Backend): Promise<"ready" | Active | string> {
+  async #prepare(backend: BackendAuth): Promise<"ready" | ActiveLogin | string> {
     const endpoint = backend.endpoints[0];
-    if (!endpoint) return "unsupported_binding";
-    const requiredScopes = this.#needed.get(backend.id);
-    this.#prepareFailures.delete(backend.id);
+    if (!endpoint) return "local process, no sign-in";
+
+    const neededScope = this.#needed.get(backend.id);
+    const saved = await this.store.get(backend.id);
+    // Already have a token and no unfulfilled step-up scope.
+    if (saved?.tokens?.access_token && !neededScope) {
+      this.#done(backend.id);
+      return "ready";
+    }
+
+    const scope = mergeScopes(configuredScopes(backend), neededScope);
+    const flow = backend.settings.flow ?? (backend.preset?.flow as string | undefined) ?? "authorization_code_pkce";
+
+    if (flow === "client_credentials") {
+      try {
+        const provider = new PiOAuthClientProvider({ backend, store: this.store, secrets: this.secrets, scope });
+        await auth(provider, { serverUrl: endpoint.url, scope, fetchFn: this.#fetch });
+        this.#done(backend.id);
+        return "ready";
+      } catch (error) {
+        return describeError(error);
+      }
+    }
+
     let receiver: Receiver | undefined;
     try {
       receiver = await receive((callback) => this.#complete(backend, callback));
-      const context = this.#context(backend, endpoint);
-      const result = await backend.oauth.prepare(context, budget(PREPARE_BUDGET_MS), { redirectUri: receiver.redirectUri, ...(requiredScopes ? { requiredScopes } : {}) });
-      if (result.type === "ready") {
+      const provider = new PiOAuthClientProvider({
+        backend,
+        store: this.store,
+        secrets: this.secrets,
+        redirectUrl: receiver.redirectUri,
+        scope,
+      });
+      const result = await auth(provider, { serverUrl: endpoint.url, scope, fetchFn: this.#fetch });
+      if (result === "AUTHORIZED") {
         receiver.close();
-        // Ready is not a sign-in: what deliveries reported still stands.
-        this.#done(backend.id, requiredScopes ?? [], false);
+        this.#done(backend.id);
         return "ready";
       }
-      receiver.state = result.state;
-      const active: Active = { login: result, receiver, required: requiredScopes ?? [], grant: await this.#grant(context), waiters: [] };
-      active.expiry = setTimeout(() => void this.#end(backend, active), Math.max(0, result.expiresAt - Date.now()));
+      if (!provider.authorizationUrl || !provider.pendingState) {
+        receiver.close();
+        return "authorization redirect was not produced";
+      }
+      receiver.state = provider.pendingState;
+      const expiresAt = Date.now() + backend.settings.loginLifetimeMs;
+      const active: ActiveLogin = {
+        serverUrl: endpoint.url,
+        authorizationUrl: provider.authorizationUrl.href,
+        state: provider.pendingState,
+        expiresAt,
+        requiredScope: neededScope,
+        initialAccessToken: saved?.tokens?.access_token,
+        provider,
+        receiver,
+        waiters: [],
+      };
+      active.expiry = setTimeout(() => this.#end(backend.id, active), backend.settings.loginLifetimeMs);
       active.expiry.unref();
       this.#active.set(backend.id, active);
       this.#render();
-      this.host.notify(`Sign in to ${backend.id}: ${result.authorizationUrl}`);
+      this.host.notify(`Sign in to ${backend.id}: ${active.authorizationUrl}`);
       return active;
     } catch (error) {
       receiver?.close();
-      const failure = code(error);
-      // Step-up scopes beyond the ceiling fail access_denied, naming them.
-      this.#prepareRefusals.delete(backend.id);
-      if (error instanceof AuthError && error.code === "access_denied" && error.requiredScopes?.length) {
-        const refusal = this.#judge(backend, error.requiredScopes, endpoint);
-        this.#prepareRefusals.set(backend.id, refusal);
-        if (refusal.outside.length || refusal.partial.length) this.#refusals.set(backend.id, refusal);
-      }
-      // A transient failure keeps the scopes deliveries asked for, for the next try.
-      const retryable = failure === "timeout" || (error instanceof AuthError && error.recovery === "retry");
-      if (!retryable) this.#needed.delete(backend.id);
-      this.#prepareFailures.set(backend.id, failure);
-      return failure;
+      return describeError(error);
     }
   }
 
-  #context(backend: BackendAuth, endpoint: Endpoint) {
-    return { backendId: backend.id, purpose: endpoint.purpose, url: endpoint.url, ...(endpoint.authentication ? { authentication: endpoint.authentication as never } : {}) };
-  }
-
-  /** The stored grant this endpoint's binding names, if any. */
-  async #grant(context: DeliveryAuthContext): Promise<{ key: string; record: StoredRecord | undefined } | undefined> {
-    const signal = AbortSignal.timeout(10_000);
-    const binding = await this.store.load(bindingKey(NAMESPACE, context), signal).catch(() => undefined);
-    const key = binding?.kind === "binding" ? binding.grantKey : undefined;
-    return key ? { key, record: await this.store.load(key, signal).catch(() => undefined) } : undefined;
-  }
-
-  /** Another pi completed a sign-in since this login was prepared: the grant, shared
-   * through the store, now has tokens covering what this login asked for. */
-  async #grantedElsewhere(active: Active): Promise<boolean> {
-    if (!active.grant) return false;
-    const record = await this.store.load(active.grant.key, AbortSignal.timeout(10_000)).catch(() => undefined);
-    if (record?.kind !== "grant" || record.generation === active.grant.record?.generation) return false;
-    return (record.token !== undefined || record.refreshToken !== undefined) && active.required.every((scope) => record.scopes.includes(scope));
-  }
-
-  /** A redirect reached this login's listener, or was pasted into this pi. */
-  async #complete(backend: Backend, callback: string): Promise<{ ok: boolean; message: string }> {
+  async #complete(backend: BackendAuth, callback: string): Promise<{ ok: boolean; message: string }> {
+    const active = this.#active.get(backend.id);
+    if (!active || active.ended) {
+      return { ok: false, message: `No active sign-in for ${backend.id}. Run /ahp login ${backend.id} in pi.` };
+    }
+    let parsed: URL;
     try {
-      const active = this.#active.get(backend.id);
-      const completed = active && stateOf(callback) === active.login.state ? active.required : [];
-      await backend.oauth.complete(callback, budget(PREPARE_BUDGET_MS));
-      this.#done(backend.id, completed);
+      parsed = new URL(callback);
+    } catch {
+      return { ok: false, message: "Invalid callback URL." };
+    }
+    const state = parsed.searchParams.get("state");
+    if (state !== active.state) {
+      this.host.notify(`That address is from another sign-in to ${backend.id}; this one is still waiting.`, "warning");
+      return { ok: false, message: `This address is from another sign-in to ${backend.id}. The current sign-in is still waiting in pi.` };
+    }
+    const oauthError = parsed.searchParams.get("error");
+    if (oauthError) {
+      const desc = parsed.searchParams.get("error_description");
+      const detail = desc ? `${oauthError}: ${desc}` : oauthError;
+      this.#end(backend.id, active);
+      this.host.notify(`Sign-in to ${backend.id} failed: ${detail}.`, "warning");
+      return { ok: false, message: `Sign-in to ${backend.id} failed (${detail}). Run /ahp login ${backend.id} in pi to try again.` };
+    }
+    const code = parsed.searchParams.get("code");
+    if (!code) {
+      active.receiver.state = active.state;
+      this.host.notify(`Sign-in to ${backend.id} callback was missing an authorization code. Its link still works.`, "warning");
+      return { ok: false, message: `Missing authorization code for ${backend.id}. The sign-in is still waiting in pi.` };
+    }
+    try {
+      await auth(active.provider, {
+        serverUrl: active.serverUrl,
+        authorizationCode: code,
+        fetchFn: this.#fetch,
+      });
+      this.#done(backend.id);
       this.host.notify(`Signed in to ${backend.id}.`);
       return { ok: true, message: `Signed in to ${backend.id}. You can close this tab.` };
     } catch (error) {
-      const failure = code(error);
-      const active = this.#active.get(backend.id);
-      const state = stateOf(callback);
-      if (active && state !== null && state !== active.login.state && !active.ended) {
-        this.host.notify(`That address is from another sign-in to ${backend.id}; this one is still waiting.`, "warning");
-        return { ok: false, message: `This address is from another sign-in to ${backend.id}. The current sign-in is still waiting in pi.` };
-      }
-      if (active && state === active.login.state) {
-        // A callback the SDK refused before using it (a wrong address, issuer or a
-        // stray request) leaves the login waiting for the real one.
-        if (await this.#live(backend, active)) {
-          if (this.#active.get(backend.id) === active) active.receiver.state = active.login.state;
-          this.host.notify(`Sign-in to ${backend.id} failed: ${failure}. Its link still works.`, "warning");
-          return { ok: false, message: `This did not complete the sign-in to ${backend.id} (${failure}). The sign-in is still waiting in pi.` };
-        }
-        // A login the SDK used up has ended; the next turn or /ahp login makes another.
-        await this.#end(backend, active);
-      }
-      // Fewer scopes granted than the login asked for: trying again changes nothing.
-      if (error instanceof AuthError && error.code === "access_denied" && error.requiredScopes?.length) {
-        const why = hint(failure, this.#judge(backend, error.requiredScopes, backend.endpoints[0]), "prepare");
-        this.host.notify(`Sign-in to ${backend.id} failed: ${failure}${why}.`, "warning");
-        return { ok: false, message: `Sign-in to ${backend.id} failed: ${failure}${why}.` };
-      }
-      this.host.notify(`Sign-in to ${backend.id} failed: ${failure}.`, "warning");
-      return { ok: false, message: `Sign-in to ${backend.id} failed (${failure}). Run /ahp login ${backend.id} in pi to try again.` };
+      const detail = describeError(error);
+      this.#end(backend.id, active);
+      this.host.notify(`Sign-in to ${backend.id} failed: ${detail}.`, "warning");
+      return { ok: false, message: `Sign-in to ${backend.id} failed (${detail}). Run /ahp login ${backend.id} in pi to try again.` };
     }
   }
 
-  /** Whether the SDK still holds this login. It refuses a callback on another
-   * path before anything can consume the login, and fails interaction_required
-   * only for one that has ended (used, cancelled or expired). */
-  async #live(backend: Backend, active: Active): Promise<boolean> {
-    if (active.login.expiresAt <= Date.now()) return false;
-    const probe = new URL(active.receiver.redirectUri);
-    probe.pathname += "/probe";
-    probe.search = new URLSearchParams({ state: active.login.state }).toString();
-    try {
-      await backend.oauth.complete(probe.href, budget(10_000));
-      return false;
-    } catch (error) {
-      return code(error) !== "interaction_required";
-    }
-  }
-
-  /** End this pi's login: expired, failed, superseded or signed out. */
-  async #end(backend: Backend, active: Active): Promise<void> {
-    if (this.#active.get(backend.id) !== active) return;
-    this.#active.delete(backend.id);
+  #end(id: string, active: ActiveLogin): void {
+    if (this.#active.get(id) !== active) return;
+    this.#active.delete(id);
     this.#stop(active);
     this.#render();
-    await backend.oauth.cancel(active.login, budget(10_000)).catch(() => {});
   }
 
-  #stop(active: Active): void {
+  #stop(active: ActiveLogin): void {
     active.ended = true;
     clearTimeout(active.expiry);
     active.receiver.close();
     for (const settle of active.waiters.splice(0)) settle();
   }
 
-  /** A grant now covers `covered` (everything, when signing out): the scopes
-   * still needed beyond it wait for the next login. */
-  #done(id: string, covered?: readonly string[], signedIn = true): void {
-    const needed = this.#needed.get(id);
-    const remaining = covered && needed ? needed.filter((scope) => !covered.includes(scope)) : [];
-    if (remaining.length) this.#needed.set(id, remaining);
-    else {
-      this.#needed.delete(id);
-      this.#told.delete(id);
-    }
-    if (signedIn) this.#deliveryFailures.delete(id);
-    this.#prepareFailures.delete(id);
+  #done(id: string): void {
+    this.#needed.delete(id);
+    this.#told.delete(id);
     const active = this.#active.get(id);
     if (!active) return;
     this.#active.delete(id);
@@ -460,21 +522,18 @@ export class Logins {
   }
 
   #render(): void {
-    const lines = [...this.#active].map(([id, active]) => `Sign in to ${id}: ${active.login.authorizationUrl}`);
+    const lines = [...this.#active].map(([id, active]) => `Sign in to ${id}: ${active.authorizationUrl}`);
     try {
       this.host.widget(lines.length ? lines : undefined);
     } catch {
-      // The session this belonged to has been replaced.
+      // Session replaced.
     }
   }
 
-  /** Whether OAuth has anything to say about this backend. */
   async #relevant(backend: BackendAuth): Promise<boolean> {
-    const endpoint = backend.endpoints[0];
-    if (!endpoint || backend.headerAuthorization || backend.preset?.type === "bearer") return false;
-    if (backend.preset?.type === "oauth" || backend.configured || this.#needed.has(backend.id) || this.#deliveryFailures.has(backend.id) || this.#prepareFailures.has(backend.id)) return true;
-    const binding = await this.store.load(bindingKey(NAMESPACE, this.#context(backend, endpoint)), AbortSignal.timeout(10_000)).catch(() => undefined);
-    return binding !== undefined;
+    if (!backend.endpoints.length || backend.headerAuthorization || backend.preset?.type === "bearer") return false;
+    if (backend.preset?.type === "oauth" || backend.configured || this.#needed.has(backend.id) || this.#active.has(backend.id)) return true;
+    return (await this.store.get(backend.id)) !== undefined;
   }
 
   /** `/ahp status|login|logout`. */
@@ -499,33 +558,23 @@ export class Logins {
     this.host.notify(lines.join("\n") || "No backends.");
   }
 
-  async #describe(backend: Backend): Promise<string> {
+  async #describe(backend: BackendAuth): Promise<string> {
     if (!backend.endpoints.length) return "local process, no sign-in";
     if (backend.headerAuthorization) return "Authorization header from hooks.json";
     if (backend.preset?.type === "bearer") return "bearer token from hooks.json";
     if (!(await this.#relevant(backend))) return "no sign-in needed";
-    const delivery = this.#deliveryFailures.get(backend.id);
     const result = await this.#ensure(backend);
-    const refusal = this.#refusal(backend.id);
     if (result === "ready") {
       const flow = backend.settings.flow ?? backend.preset?.flow;
-      const refused = refusal ? `; last refused${hint("access_denied", refusal, "delivery")}` : "";
-      const failed = delivery ? `; last delivery: ${delivery}${hint(delivery, undefined, "delivery")}` : "";
-      return `${flow === "client_credentials" ? "client-credentials" : "authorized"}${refused}${failed}`;
+      return flow === "client_credentials" ? "client-credentials" : "authorized";
     }
-    if (typeof result === "string") {
-      const own = `failing: ${result}${hint(result, this.#prepareRefusals.get(backend.id), "prepare")}`;
-      // A delivery failing the same way is this failure again, already explained.
-      const failed = delivery && delivery !== result ? `; last delivery: ${delivery}${hint(delivery, undefined, "delivery")}` : "";
-      return `${own}${failed}${refusal ? `; last refused${hint("access_denied", refusal, "delivery")}` : ""}`;
-    }
-    return `needs-login: ${result.login.authorizationUrl}`;
+    if (typeof result === "string") return `failing: ${result}`;
+    return `needs-login: ${result.authorizationUrl}`;
   }
 
   async #login(target: string | undefined): Promise<void> {
     const backends = target ? [this.#backends.get(target)!] : [...this.#backends.values()];
     let walked = 0;
-    /** Backends that were reported on: a closing "nothing needed" would contradict. */
     let reported = 0;
     for (const backend of backends) {
       if (!target && !(await this.#relevant(backend))) continue;
@@ -534,18 +583,12 @@ export class Logins {
         continue;
       }
       const result = await this.#ensure(backend);
-      const refusal = this.#refusal(backend.id);
-      if (result === "ready" && refusal) {
-        this.host.notify(`${backend.id} is signed in, but was last refused${hint("access_denied", refusal, "delivery")}: a sign-in cannot fix that.`, "warning");
-        reported++;
-        continue;
-      }
       if (result === "ready") {
         if (target) this.host.notify(`${backend.id} is already signed in. /ahp logout ${backend.id} first to sign in as someone else.`);
         continue;
       }
       if (typeof result === "string") {
-        this.host.notify(`${backend.id} cannot sign in: ${result}${hint(result, this.#prepareRefusals.get(backend.id), "prepare")}`, "warning");
+        this.host.notify(`${backend.id} cannot sign in: ${result}`, "warning");
         reported++;
         continue;
       }
@@ -556,34 +599,34 @@ export class Logins {
   }
 
   /** Open the browser and wait for the redirect, or for a pasted one. */
-  async #signIn(backend: Backend, active: Active): Promise<void> {
-    // Ended since it was prepared: there is nothing to wait for.
+  async #signIn(backend: BackendAuth, active: ActiveLogin): Promise<void> {
     if (active.ended) return;
-    this.host.open(active.login.authorizationUrl);
+    this.host.open(active.authorizationUrl);
     const ended = new Promise<{ type: "ended" }>((resolve) => {
       if (active.ended) resolve({ type: "ended" });
       else active.waiters.push(() => resolve({ type: "ended" }));
     });
-    // The listener never keeps pi alive by itself: while a person is asked to sign
-    // in (`pi -p "/ahp login …"` too), this does, until the login ends.
-    const hold = setTimeout(() => {}, Math.max(0, active.login.expiresAt - Date.now()));
+    // Keep the process alive while waiting for the browser callback (e.g. `pi -p "/ahp login ..."`).
+    const hold = setTimeout(() => {}, Math.max(0, active.expiresAt - Date.now()));
     try {
       for (;;) {
         const stop = new AbortController();
         const contenders: Promise<{ type: "ended" } | { type: "pasted"; value: string | undefined }>[] = [ended];
         if (this.host.hasUI) {
-          contenders.push(this.host.input(`Sign in to ${backend.id}`, "If the browser cannot reach pi, paste the address it ended on", stop.signal).then((value) => ({ type: "pasted" as const, value })));
+          contenders.push(
+            this.host
+              .input(`Sign in to ${backend.id}`, "If the browser cannot reach pi, paste the address it ended on", stop.signal)
+              .then((value) => ({ type: "pasted" as const, value })),
+          );
         }
         const first = await Promise.race(contenders);
         stop.abort();
         const value = first.type === "pasted" ? first.value?.trim() : undefined;
         if (!value) return;
-        // Not the redirect (the sign-in link itself, say): the login stays as it was.
         if (!onRedirect(value, active.receiver.redirectUri)) {
           this.host.notify(`That is not where the browser ended. Paste the address that starts with ${active.receiver.redirectUri}.`, "warning");
           continue;
         }
-        // The paste completes here, in the pi that owns the login.
         const result = await this.#complete(backend, value);
         if (result.ok || active.ended) return;
       }
@@ -592,47 +635,17 @@ export class Logins {
     }
   }
 
-  /** The session ends (or pi replaces this instance): every login this pi shows
-   * ends with it, so an old link can never sign anyone in. */
-  async close(): Promise<void> {
-    await Promise.all([...this.#active].map(([id, active]) => this.#end(this.#backends.get(id)!, active)));
-  }
-
   async #logout(id: string): Promise<void> {
-    const backend = this.#backends.get(id)!;
-    const signal = AbortSignal.timeout(30_000);
     const active = this.#active.get(id);
-    if (active) await this.#end(backend, active);
-    for (const endpoint of backend.endpoints) {
-      const grant = await this.#grant(this.#context(backend, endpoint));
-      if (!grant) continue;
-      await this.store.coordinate(grant.key, signal, async () => {
-        const record = await this.store.load(grant.key, signal);
-        if (record) await this.store.compareAndSet(grant.key, record.generation, undefined, signal);
-      });
-    }
+    if (active) this.#end(id, active);
+    await this.store.clear(id);
     this.#done(id);
-    this.#refusals.delete(id);
-    this.#prepareRefusals.delete(id);
     this.host.notify(`Signed out of ${id}.`);
   }
-}
 
-function hint(failure: string, refusal: Refusal | undefined, source: Source): string {
-  if (failure === "credential_unavailable") return " (no client: set oauth.clientId, oauth.clientMetadataDocument, or oauth.issuer with oauth.registration in hooks.json)";
-  if (failure === "access_denied" && refusal) {
-    const parts: string[] = [];
-    if (refusal.outside.length) parts.push(`it needs scopes this backend is not allowed: ${refusal.outside.join(" ")}; add them to oauth.scopes in hooks.json to allow them`);
-    if (refusal.partial.length) parts.push(`it needs scopes not allowed on every endpoint: ${refusal.partial.join(" ")}; set oauth.scopes in hooks.json`);
-    // Every scope was allowed: the issuer granted fewer than asked for.
-    if (!parts.length) parts.push(`the issuer did not grant ${refusal.required.join(" ")}`);
-    return ` (${parts.join("; ")})`;
+  async close(): Promise<void> {
+    for (const [id, active] of [...this.#active]) {
+      this.#end(id, active);
+    }
   }
-  // A sign-in's own bare access_denied is local issuer trust. A delivery's may be
-  // that too, or a token endpoint's denial: no more is known.
-  if (failure === "access_denied") {
-    return source === "prepare" ? " (the issuer is not trusted: set oauth.issuer, or oauth.trustAdvertisedIssuer for a browser sign-in, in hooks.json)" : " (access was denied)";
-  }
-  if (failure === "untrusted_destination") return " (a private address: set oauth.allowPrivateNetwork in hooks.json)";
-  return "";
 }
