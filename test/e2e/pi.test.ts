@@ -23,6 +23,16 @@ beforeAll(async () => {
   };
   const tarball = (await run(["npm", "pack", "--ignore-scripts", "--pack-destination", root], REPO)).split("\n").at(-1)!;
   await run(["tar", "xzf", join(root, tarball), "-C", installed, "--strip-components=1"], root);
+  const pkgPath = join(installed, "package.json");
+  const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { dependencies?: Record<string, string> };
+  if (pkg.dependencies) {
+    for (const [name, spec] of Object.entries(pkg.dependencies)) {
+      if (spec.startsWith("file:") && !spec.startsWith("file:/")) {
+        pkg.dependencies[name] = `file:${resolve(REPO, spec.slice("file:".length))}`;
+      }
+    }
+    writeFileSync(pkgPath, JSON.stringify(pkg, null, 2));
+  }
   await run(["npm", "install", "--ignore-scripts", "--no-audit", "--no-fund", "--omit=dev", "--omit=peer", "--legacy-peer-deps"], installed);
 }, 120000);
 

@@ -151,7 +151,14 @@ export class Adapter {
         source: SOURCE,
         harness: { name: "pi", version: VERSION },
         capabilities: this.ctx.hasUI ? capabilities : withoutUI,
-        ...(this.logins ? { auth: this.logins.provider } : {}),
+        ...(this.logins
+          ? {
+              authProvider: this.logins.authProvider,
+              auth: {
+                resolveCredentialReference: (reference: string) => this.logins!.secrets.get(reference),
+              },
+            }
+          : {}),
         manifestMetadata: {
           authentication: ["bearer", "oauth"],
           contentCategories,
@@ -226,11 +233,8 @@ export class Adapter {
    * are read at startup, each turn and each /ahp. */
   initialization(startup = false): void {
     for (const issue of unseen(this.hooks?.initializationDiagnostics ?? [], this.#seen)) {
-      // Configuration discovery runs at the event endpoint.
-      this.logins?.observe(issue.backendId, issue.authError && issue.recovery ? { code: issue.authError, recovery: issue.recovery, ...(issue.requiredScopes ? { requiredScopes: issue.requiredScopes } : {}) } : undefined, "event");
-      // A login is shown at the next turn, not here: startup never waits on a person.
-      const line = `${issue.backendId}: ${issue.code}${issue.authError ? ` (${issue.authError})` : ""}`;
-      if (issue.recovery === "login") this.log(`${issue.backendId}: ${issue.code}: needs a sign-in`);
+      const line = `${issue.backendId}: ${issue.code}`;
+      if (this.logins?.needsLogin(issue.backendId)) this.log(`${line}: needs a sign-in`);
       else if (startup) this.warn(`Agent Hooks Protocol: ${line}`);
       else this.log(line);
     }
@@ -241,9 +245,7 @@ export class Adapter {
     // The adapter reads no attachment back: release what the SDK kept.
     void result.content?.close().catch(() => {});
     for (const diagnostic of result.diagnostics) {
-      // Preparation fails at an upload endpoint; interception and observation at the event endpoint.
-      this.logins?.observe(diagnostic.backendId, diagnostic.auth, diagnostic.phase === "preparation" ? "upload" : "event");
-      const line = `${diagnostic.backendId} ${diagnostic.phase}: ${diagnostic.code}${diagnostic.auth ? ` (${diagnostic.auth.code})` : ""}`;
+      const line = `${diagnostic.backendId} ${diagnostic.phase}: ${diagnostic.code}`;
       if (diagnostic.syntheticDenial) this.warn(`${line} (denied by failure policy)`);
       else this.log(line);
     }
