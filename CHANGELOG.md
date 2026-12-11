@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.0](https://github.com/agenthooksprotocol/adapter-pi/compare/v0.4.0...v0.5.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **oauth:** align OAuth with MCP SDK on agenthooksprotocol 0.18.0 ([#9](https://github.com/agenthooksprotocol/adapter-pi/issues/9))
+
+### Features
+
+* **oauth:** align OAuth with MCP SDK on agenthooksprotocol 0.18.0 ([#9](https://github.com/agenthooksprotocol/adapter-pi/issues/9)) ([a05e860](https://github.com/agenthooksprotocol/adapter-pi/commit/a05e86087e36270b47a2dbd5fb5b4d968736a055))
+
 ## [0.4.0](https://github.com/agenthooksprotocol/adapter-pi/compare/v0.3.0...v0.4.0) (2026-11-19)
 
 
